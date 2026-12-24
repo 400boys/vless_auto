@@ -141,3 +141,52 @@ test("computeProfileStatus keeps profile in_use during the 15s grace window afte
   // 20 seconds later with 0 open sockets -> returns to idle active
   assert.equal(computeProfileStatus(activeProfile, 0, t0 + 20_000), "active");
 });
+
+test("ProfileStore tracks devices per profile, suspends per profile, and persists global blacklist", () => {
+  const filePath = makeTempStorePath();
+  const store1 = new ProfileStore({ filePath, defaultUuid: DEFAULT_UUID });
+  const primary = store1.getPrimary()!;
+  const second = store1.create({
+    name: "Second",
+    maxSpeedMbps: null,
+    dataLimitGb: null,
+    expiresAt: null,
+  });
+
+  const t0 = Date.parse("2026-12-24T19:00:00.000Z");
+  store1.markActive(primary.id, t0, "102.244.10.5", "v2rayNG/1.8");
+  store1.recordTraffic(primary.id, 4096, t0 + 500, "102.244.10.5");
+
+  const p1 = store1.getById(primary.id)!;
+  assert.equal(p1.devices.length, 1);
+  assert.equal(p1.devices[0].ip, "102.244.10.5");
+  assert.equal(p1.devices[0].bytesUsed, 4096);
+  assert.equal(store1.checkDeviceAccess(primary.id, "102.244.10.5").allowed, true);
+
+  // Suspend on primary only
+  store1.setDeviceSuspended(primary.id, "102.244.10.5", true);
+  assert.deepEqual(store1.checkDeviceAccess(primary.id, "102.244.10.5"), {
+    allowed: false,
+    reason: "DEVICE_SUSPENDED",
+  });
+  // Still allowed on second profile until blacklisted globally
+  assert.equal(store1.checkDeviceAccess(second.id, "102.244.10.5").allowed, true);
+
+  // Blacklist globally -> blocked on all profiles
+  store1.addToBlacklist({ ip: "102.244.10.5", profileId: primary.id, reason: "Abus" });
+  assert.equal(store1.isBlacklisted("102.244.10.5"), true);
+  assert.deepEqual(store1.checkDeviceAccess(second.id, "102.244.10.5"), {
+    allowed: false,
+    reason: "BLACKLISTED",
+  });
+
+  // Reload from disk and verify persistence
+  const store2 = new ProfileStore({ filePath, defaultUuid: DEFAULT_UUID });
+  assert.equal(store2.isBlacklisted("102.244.10.5"), true);
+  assert.equal(store2.listBlacklist().length, 1);
+  assert.equal(store2.getById(primary.id)!.devices[0].suspended, true);
+
+  // Unblacklist
+  assert.equal(store2.removeFromBlacklist("102.244.10.5"), true);
+  assert.equal(store2.isBlacklisted("102.244.10.5"), false);
+});

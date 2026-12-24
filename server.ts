@@ -9,6 +9,7 @@ import QRCode from "qrcode";
 import { WebSocket, WebSocketServer } from "ws";
 import type { RawData } from "ws";
 import {
+  ACTIVE_WINDOW_MS,
   checkProfileAccess,
   computeProfileStatus,
   isProfileInUse,
@@ -21,7 +22,9 @@ import { BandwidthLimiter, ThroughputTracker } from "./src/server/trafficControl
 import {
   buildVlessLink,
   decodeEarlyDataHeader,
+  extractClientIp,
   extractRequestHost,
+  normalizeClientIp,
   parseUpgradeRequestUrl,
   parseVlessPacket,
   verifyAccessToken,
@@ -48,9 +51,16 @@ const profileStore = new ProfileStore({
   defaultUuid: UUID,
 });
 
-const activeTunnels = new Map<string, Set<() => void>>();
+interface ActiveTunnelEntry {
+  profileId: string;
+  ip: string;
+  close: () => void;
+}
+
+const activeTunnels = new Map<string, Set<ActiveTunnelEntry>>();
 const bandwidthLimiters = new Map<string, BandwidthLimiter>();
 const throughputTrackers = new Map<string, ThroughputTracker>();
+const deviceThroughputTrackers = new Map<string, ThroughputTracker>();
 const qrCache = new Map<string, string>();
 
 function getLimiter(profile: VlessProfile): BandwidthLimiter {
@@ -71,15 +81,47 @@ function getTracker(profileId: string): ThroughputTracker {
   return tracker;
 }
 
+function getDeviceTracker(profileId: string, ip: string): ThroughputTracker {
+  const key = `${profileId}:${ip}`;
+  let tracker = deviceThroughputTrackers.get(key);
+  if (!tracker) {
+    tracker = new ThroughputTracker(3000);
+    deviceThroughputTrackers.set(key, tracker);
+  }
+  return tracker;
+}
+
 function disconnectProfileTunnels(profileId: string): void {
   const tunnels = activeTunnels.get(profileId);
   if (!tunnels) {
     return;
   }
-  for (const closeTunnel of Array.from(tunnels)) {
-    closeTunnel();
+  for (const entry of Array.from(tunnels)) {
+    entry.close();
   }
   activeTunnels.delete(profileId);
+}
+
+function disconnectDeviceTunnels(profileId: string, ip: string): void {
+  const tunnels = activeTunnels.get(profileId);
+  if (!tunnels) {
+    return;
+  }
+  for (const entry of Array.from(tunnels)) {
+    if (entry.ip === ip) {
+      entry.close();
+    }
+  }
+}
+
+function disconnectBlacklistedIpTunnels(ip: string): void {
+  for (const tunnels of activeTunnels.values()) {
+    for (const entry of Array.from(tunnels)) {
+      if (entry.ip === ip) {
+        entry.close();
+      }
+    }
+  }
 }
 
 async function getQrDataUrl(vlessLink: string): Promise<string> {
@@ -105,7 +147,16 @@ async function getQrDataUrl(vlessLink: string): Promise<string> {
 
 function serializeProfile(profile: VlessProfile, detectedHost: string) {
   const nowMs = Date.now();
-  const activeConnections = activeTunnels.get(profile.id)?.size ?? 0;
+  const tunnelSet = activeTunnels.get(profile.id);
+  const activeConnections = tunnelSet?.size ?? 0;
+
+  const deviceConns = new Map<string, number>();
+  if (tunnelSet) {
+    for (const entry of tunnelSet) {
+      deviceConns.set(entry.ip, (deviceConns.get(entry.ip) ?? 0) + 1);
+    }
+  }
+
   const inUse = isProfileInUse(profile, activeConnections, nowMs);
   const tracker = throughputTrackers.get(profile.id);
   const currentSpeedBps = inUse && tracker ? tracker.getBytesPerSecond(nowMs) : 0;
@@ -118,8 +169,50 @@ function serializeProfile(profile: VlessProfile, detectedHost: string) {
     label: profile.name,
   });
 
+  const devices = profile.devices
+    .map((device) => {
+      const conns = deviceConns.get(device.ip) ?? 0;
+      const blacklisted = profileStore.isBlacklisted(device.ip);
+      const lastMs = Date.parse(device.lastSeenAt);
+      const recentlyActive =
+        Number.isFinite(lastMs) && nowMs - lastMs >= 0 && nowMs - lastMs <= ACTIVE_WINDOW_MS;
+      const isOnline = !blacklisted && !device.suspended && (conns > 0 || recentlyActive);
+      const dTracker = deviceThroughputTrackers.get(`${profile.id}:${device.ip}`);
+      const deviceSpeedBps = isOnline && dTracker ? dTracker.getBytesPerSecond(nowMs) : 0;
+
+      const deviceStatus = blacklisted
+        ? "blacklisted"
+        : device.suspended
+          ? "suspended"
+          : isOnline
+            ? "online"
+            : "idle";
+
+      return {
+        ...device,
+        activeConnections: conns,
+        currentSpeedBps: deviceSpeedBps,
+        isOnline,
+        blacklisted,
+        status: deviceStatus,
+      };
+    })
+    .sort((a, b) => {
+      const rank = (s: string) =>
+        s === "online" ? 0 : s === "suspended" ? 1 : s === "blacklisted" ? 2 : 3;
+      const diff = rank(a.status) - rank(b.status);
+      if (diff !== 0) {
+        return diff;
+      }
+      return Date.parse(b.lastSeenAt) - Date.parse(a.lastSeenAt);
+    });
+
+  const activeDevicesCount = devices.filter((d) => d.isOnline).length;
+
   return {
     ...profile,
+    devices,
+    activeDevicesCount,
     activeConnections,
     isInUse: inUse,
     currentSpeedBps,
@@ -202,7 +295,7 @@ async function createServer() {
     }
   });
 
-  // Liste tous les profils avec leur état en direct et consommation
+  // Liste tous les profils avec leur état en direct, appareils et liste noire
   app.get("/api/profiles", (req, res) => {
     const detectedHost = getHost(req);
     const profiles = profileStore.list().map((p) => serializeProfile(p, detectedHost));
@@ -211,6 +304,7 @@ async function createServer() {
       host: detectedHost,
       wsPath: WS_PATH,
       profiles,
+      blacklist: profileStore.listBlacklist(),
     });
   });
 
@@ -328,9 +422,87 @@ async function createServer() {
     disconnectProfileTunnels(id);
     bandwidthLimiters.delete(id);
     throughputTrackers.delete(id);
+    for (const key of Array.from(deviceThroughputTrackers.keys())) {
+      if (key.startsWith(`${id}:`)) {
+        deviceThroughputTrackers.delete(key);
+      }
+    }
     profileStore.delete(id);
 
     res.status(200).json({ deleted: true, id });
+  });
+
+  // Suspendre ou réactiver un appareil spécifique (par IP) sur un profil
+  app.post("/api/profiles/:id/devices/suspend", (req, res) => {
+    const { id } = req.params;
+    const body = (req.body ?? {}) as Record<string, unknown>;
+    const normalizedIp = normalizeClientIp(typeof body.ip === "string" ? body.ip : null);
+    if (!normalizedIp) {
+      res.status(400).json({ message: "Adresse IP d'appareil invalide." });
+      return;
+    }
+    if (typeof body.suspended !== "boolean") {
+      res.status(400).json({ message: "Le paramètre suspended doit être un booléen." });
+      return;
+    }
+
+    const updated = profileStore.setDeviceSuspended(id, normalizedIp, body.suspended);
+    if (!updated) {
+      res.status(404).json({ message: "Profil introuvable." });
+      return;
+    }
+
+    if (body.suspended) {
+      disconnectDeviceTunnels(id, normalizedIp);
+    }
+
+    const detectedHost = getHost(req);
+    res.status(200).json({
+      profile: serializeProfile(updated, detectedHost),
+    });
+  });
+
+  // Ajouter une IP à la liste noire globale (bloque sur tous les profils)
+  app.post("/api/blacklist", (req, res) => {
+    const body = (req.body ?? {}) as Record<string, unknown>;
+    const normalizedIp = normalizeClientIp(typeof body.ip === "string" ? body.ip : null);
+    if (!normalizedIp) {
+      res.status(400).json({ message: "Adresse IP invalide." });
+      return;
+    }
+    const reason = typeof body.reason === "string" ? body.reason : null;
+    const profileId = typeof body.profileId === "string" ? body.profileId : null;
+
+    const entry = profileStore.addToBlacklist({
+      ip: normalizedIp,
+      reason,
+      profileId,
+    });
+    disconnectBlacklistedIpTunnels(normalizedIp);
+
+    res.status(201).json({
+      entry,
+      blacklist: profileStore.listBlacklist(),
+    });
+  });
+
+  // Retirer une IP de la liste noire globale
+  app.delete("/api/blacklist/:ip", (req, res) => {
+    const normalizedIp = normalizeClientIp(req.params.ip);
+    if (!normalizedIp) {
+      res.status(400).json({ message: "Adresse IP invalide." });
+      return;
+    }
+    const removed = profileStore.removeFromBlacklist(normalizedIp);
+    if (!removed) {
+      res.status(404).json({ message: "IP introuvable dans la liste noire." });
+      return;
+    }
+    res.status(200).json({
+      removed: true,
+      ip: normalizedIp,
+      blacklist: profileStore.listBlacklist(),
+    });
   });
 
   const useViteDev =
@@ -362,18 +534,33 @@ async function createServer() {
       return;
     }
 
+    // Rejette immédiatement toute IP présente dans la liste noire globale
+    const clientIp = extractClientIp(req.headers, req.socket.remoteAddress);
+    if (profileStore.isBlacklisted(clientIp)) {
+      socket.write("HTTP/1.1 403 Forbidden\r\nConnection: close\r\n\r\n");
+      socket.destroy();
+      return;
+    }
+
     wss.handleUpgrade(req, socket, head, (ws) => {
       wss.emit("connection", ws, req);
     });
   });
 
   wss.on("connection", (ws, req) => {
+    const clientIp = extractClientIp(req.headers, req.socket.remoteAddress);
+    const rawUserAgent = Array.isArray(req.headers["user-agent"])
+      ? req.headers["user-agent"][0]
+      : req.headers["user-agent"] ?? null;
+
     let initialized = false;
     let tcpConnected = false;
     let closed = false;
     let activeProfileId: string | null = null;
+    let tunnelEntry: ActiveTunnelEntry | null = null;
     let limiter: BandwidthLimiter | null = null;
     let tracker: ThroughputTracker | null = null;
+    let deviceTracker: ThroughputTracker | null = null;
     let tcpSocket: net.Socket | null = null;
     let pendingChunks: Buffer[] = [];
     let pendingBytes = 0;
@@ -394,14 +581,15 @@ async function createServer() {
 
       if (activeProfileId) {
         const set = activeTunnels.get(activeProfileId);
-        if (set) {
-          set.delete(cleanup);
+        if (set && tunnelEntry) {
+          set.delete(tunnelEntry);
           if (set.size === 0) {
             activeTunnels.delete(activeProfileId);
           }
         }
         profileStore.flushIfDirty();
         activeProfileId = null;
+        tunnelEntry = null;
       }
 
       if (tcpSocket) {
@@ -421,18 +609,27 @@ async function createServer() {
       if (!activeProfileId || closed) {
         return false;
       }
-      const updated = profileStore.recordTraffic(activeProfileId, byteCount);
+      const updated = profileStore.recordTraffic(activeProfileId, byteCount, Date.now(), clientIp);
       if (!updated) {
         cleanup();
         return false;
       }
-      if (tracker && byteCount > 0) {
-        tracker.record(byteCount);
+      if (byteCount > 0) {
+        tracker?.record(byteCount);
+        deviceTracker?.record(byteCount);
       }
       const access = checkProfileAccess(updated);
       if (!access.allowed) {
         if (ws.readyState === WebSocket.OPEN) {
           ws.close(1008, access.reason || "Access revoked");
+        }
+        cleanup();
+        return false;
+      }
+      const deviceAccess = profileStore.checkDeviceAccess(activeProfileId, clientIp);
+      if (!deviceAccess.allowed) {
+        if (ws.readyState === WebSocket.OPEN) {
+          ws.close(1008, deviceAccess.reason || "Device blocked");
         }
         cleanup();
         return false;
@@ -495,18 +692,29 @@ async function createServer() {
           return;
         }
 
+        const deviceAccess = profileStore.checkDeviceAccess(profile.id, clientIp);
+        if (!deviceAccess.allowed) {
+          if (ws.readyState === WebSocket.OPEN) {
+            ws.close(1008, deviceAccess.reason || "Device blocked");
+          }
+          cleanup();
+          return;
+        }
+
         initialized = true;
         activeProfileId = profile.id;
         limiter = getLimiter(profile);
         tracker = getTracker(profile.id);
+        deviceTracker = getDeviceTracker(profile.id, clientIp);
+        tunnelEntry = { profileId: profile.id, ip: clientIp, close: cleanup };
 
         let tunnelSet = activeTunnels.get(profile.id);
         if (!tunnelSet) {
           tunnelSet = new Set();
           activeTunnels.set(profile.id, tunnelSet);
         }
-        tunnelSet.add(cleanup);
-        profileStore.markActive(profile.id);
+        tunnelSet.add(tunnelEntry);
+        profileStore.markActive(profile.id, Date.now(), clientIp, rawUserAgent);
 
         const { version, targetHost, targetPort, initialPayload } = parsed.packet;
 

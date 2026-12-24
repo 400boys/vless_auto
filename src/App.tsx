@@ -1,10 +1,12 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { Plus, RefreshCw } from "lucide-react";
+import { Plus, RefreshCw, ShieldBan } from "lucide-react";
+import { BlacklistModal } from "./components/BlacklistModal";
 import { ExtendProfileModal } from "./components/ExtendProfileModal";
 import { ProfileCard } from "./components/ProfileCard";
 import { ProfileConfigInspector } from "./components/ProfileConfigInspector";
 import { ProfileFormModal } from "./components/ProfileFormModal";
 import type {
+  BlacklistedIpItem,
   ProfileConfigResponse,
   ProfileFormPayload,
   ProfileItem,
@@ -17,6 +19,7 @@ type FilterTab = "all" | "active" | "in_use" | "inactive";
 
 export default function App() {
   const [profiles, setProfiles] = useState<ProfileItem[]>([]);
+  const [blacklist, setBlacklist] = useState<BlacklistedIpItem[]>([]);
   const [host, setHost] = useState("");
   const [wsPath, setWsPath] = useState("/vless");
   const [selectedId, setSelectedId] = useState<string | null>(null);
@@ -28,11 +31,13 @@ export default function App() {
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
   const [busyProfileId, setBusyProfileId] = useState<string | null>(null);
+  const [deviceBusyKey, setDeviceBusyKey] = useState<string | null>(null);
 
   const [formModal, setFormModal] = useState<
     { open: false } | { open: true; mode: "create" } | { open: true; mode: "edit"; profile: ProfileItem }
   >({ open: false });
   const [extendTarget, setExtendTarget] = useState<ProfileItem | null>(null);
+  const [blacklistModalOpen, setBlacklistModalOpen] = useState(false);
   const [modalSubmitting, setModalSubmitting] = useState(false);
   const [modalError, setModalError] = useState<string | null>(null);
 
@@ -52,6 +57,7 @@ export default function App() {
       }
       const data = (await response.json()) as ProfilesApiResponse;
       setProfiles(data.profiles);
+      setBlacklist(data.blacklist ?? []);
       setHost(data.host);
       setWsPath(data.wsPath);
       setError(null);
@@ -252,20 +258,100 @@ export default function App() {
     }
   };
 
+  const handleToggleDeviceSuspend = async (
+    profileId: string,
+    ip: string,
+    suspended: boolean
+  ) => {
+    const key = `${profileId}:${ip}`;
+    setDeviceBusyKey(key);
+    try {
+      const res = await fetch(
+        `/api/profiles/${encodeURIComponent(profileId)}/devices/suspend`,
+        {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ ip, suspended }),
+        }
+      );
+      if (res.ok) {
+        const data = (await res.json()) as { profile: ProfileItem };
+        setProfiles((prev) =>
+          prev.map((item) => (item.id === data.profile.id ? data.profile : item))
+        );
+      }
+    } finally {
+      setDeviceBusyKey(null);
+    }
+  };
+
+  const handleAddToBlacklist = async (payload: {
+    ip: string;
+    profileId?: string;
+    reason?: string;
+  }): Promise<boolean> => {
+    const busyKey = `blacklist:${payload.ip}`;
+    setDeviceBusyKey(busyKey);
+    setModalSubmitting(true);
+    setModalError(null);
+    try {
+      const res = await fetch("/api/blacklist", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(payload),
+      });
+      const data = (await res.json()) as {
+        blacklist?: BlacklistedIpItem[];
+        message?: string;
+      };
+      if (!res.ok) {
+        setModalError(data.message || "Impossible de blacklister cette adresse IP.");
+        return false;
+      }
+      if (data.blacklist) {
+        setBlacklist(data.blacklist);
+      }
+      await fetchProfiles(false);
+      return true;
+    } catch {
+      setModalError("Erreur réseau lors de l'ajout à la liste noire.");
+      return false;
+    } finally {
+      setModalSubmitting(false);
+      setDeviceBusyKey(null);
+    }
+  };
+
+  const handleRemoveFromBlacklist = async (ip: string) => {
+    setDeviceBusyKey(`blacklist:${ip}`);
+    try {
+      const res = await fetch(`/api/blacklist/${encodeURIComponent(ip)}`, {
+        method: "DELETE",
+      });
+      if (res.ok) {
+        const data = (await res.json()) as { blacklist?: BlacklistedIpItem[] };
+        if (data.blacklist) {
+          setBlacklist(data.blacklist);
+        }
+        await fetchProfiles(false);
+      }
+    } finally {
+      setDeviceBusyKey(null);
+    }
+  };
+
   const stats = useMemo(() => {
-    let inUseCount = 0;
+    let activeDevicesCount = 0;
     let activeCount = 0;
     let totalBytes = 0;
     for (const p of profiles) {
       totalBytes += p.bytesUsed;
-      if (p.isInUse) {
-        inUseCount += 1;
-      }
+      activeDevicesCount += p.activeDevicesCount;
       if (p.status === "active" || p.status === "in_use") {
         activeCount += 1;
       }
     }
-    return { total: profiles.length, inUseCount, activeCount, totalBytes };
+    return { total: profiles.length, activeDevicesCount, activeCount, totalBytes };
   }, [profiles]);
 
   const filteredProfiles = useMemo(() => {
@@ -334,13 +420,13 @@ export default function App() {
               </dd>
             </div>
             <div className="space-y-1">
-              <dt className="text-xs text-slate-400">En cours d&apos;utilisation</dt>
+              <dt className="text-xs text-slate-400">Appareils connectés</dt>
               <dd
                 className={`font-mono text-2xl font-semibold tabular-nums ${
-                  stats.inUseCount > 0 ? "text-emerald-400" : "text-white"
+                  stats.activeDevicesCount > 0 ? "text-emerald-400" : "text-white"
                 }`}
               >
-                {stats.inUseCount}
+                {stats.activeDevicesCount}
               </dd>
             </div>
             <div className="space-y-1">
@@ -413,6 +499,24 @@ export default function App() {
                     </button>
                   ))}
                 </div>
+
+                <button
+                  type="button"
+                  onClick={() => {
+                    setModalError(null);
+                    setBlacklistModalOpen(true);
+                  }}
+                  className={`inline-flex min-h-[36px] items-center gap-1.5 rounded-xl border px-3.5 py-1.5 text-xs font-medium whitespace-nowrap shrink-0 transition-colors cursor-pointer ${
+                    blacklist.length > 0
+                      ? "border-rose-500/30 bg-rose-500/10 text-rose-300 hover:bg-rose-500/20"
+                      : "border-white/[0.08] bg-[#11161F] text-slate-300 hover:bg-white/[0.05] hover:text-white"
+                  }`}
+                >
+                  <ShieldBan className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
+                  <span>
+                    Liste noire{blacklist.length > 0 ? ` (${blacklist.length})` : ""}
+                  </span>
+                </button>
               </div>
 
               <div className="overflow-hidden rounded-2xl border border-white/[0.08] bg-[#11161F] divide-y divide-white/[0.07]">
@@ -444,6 +548,7 @@ export default function App() {
                       profile={profile}
                       selected={profile.id === selectedId}
                       busy={busyProfileId === profile.id}
+                      deviceBusyKey={deviceBusyKey}
                       onSelect={setSelectedId}
                       onToggleEnabled={(p) => void handleToggleEnabled(p)}
                       onEdit={(p) => {
@@ -455,6 +560,13 @@ export default function App() {
                         setExtendTarget(p);
                       }}
                       onDelete={(id) => void handleDelete(id)}
+                      onToggleDeviceSuspend={(profileId, ip, suspended) =>
+                        void handleToggleDeviceSuspend(profileId, ip, suspended)
+                      }
+                      onBlacklistDevice={(profileId, ip) =>
+                        void handleAddToBlacklist({ profileId, ip })
+                      }
+                      onUnblacklistIp={(ip) => void handleRemoveFromBlacklist(ip)}
                     />
                   ))
                 )}
@@ -499,6 +611,18 @@ export default function App() {
           serverError={modalError}
           onClose={() => setExtendTarget(null)}
           onConfirm={(days) => void handleExtendConfirm(days)}
+        />
+      )}
+
+      {blacklistModalOpen && (
+        <BlacklistModal
+          entries={blacklist}
+          submitting={modalSubmitting}
+          busyKey={deviceBusyKey}
+          serverError={modalError}
+          onClose={() => setBlacklistModalOpen(false)}
+          onAdd={(payload) => handleAddToBlacklist(payload)}
+          onRemove={(ip) => void handleRemoveFromBlacklist(ip)}
         />
       )}
     </div>

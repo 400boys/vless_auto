@@ -5,6 +5,30 @@ export type ProfileStatus =
   | "expired"
   | "quota_exceeded";
 
+export type DeviceStatus = "online" | "idle" | "suspended" | "blacklisted";
+
+export interface ProfileDeviceItem {
+  ip: string;
+  userAgent: string | null;
+  bytesUsed: number;
+  firstSeenAt: string;
+  lastSeenAt: string;
+  suspended: boolean;
+  activeConnections: number;
+  currentSpeedBps: number;
+  isOnline: boolean;
+  blacklisted: boolean;
+  status: DeviceStatus;
+}
+
+export interface BlacklistedIpItem {
+  ip: string;
+  reason: string | null;
+  blacklistedAt: string;
+  sourceProfileId: string | null;
+  sourceProfileName: string | null;
+}
+
 export interface ProfileItem {
   id: string;
   name: string;
@@ -16,6 +40,8 @@ export interface ProfileItem {
   expiresAt: string | null;
   createdAt: string;
   lastActiveAt: string | null;
+  devices: ProfileDeviceItem[];
+  activeDevicesCount: number;
   activeConnections: number;
   isInUse: boolean;
   currentSpeedBps: number;
@@ -28,6 +54,7 @@ export interface ProfilesApiResponse {
   host: string;
   wsPath: string;
   profiles: ProfileItem[];
+  blacklist: BlacklistedIpItem[];
 }
 
 export interface ProfileConfigResponse {

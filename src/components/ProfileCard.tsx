@@ -1,6 +1,16 @@
 import { useState } from "react";
-import { CalendarPlus, Pencil, Power, QrCode, Trash2 } from "lucide-react";
+import {
+  CalendarPlus,
+  ChevronDown,
+  ChevronUp,
+  Pencil,
+  Power,
+  QrCode,
+  Smartphone,
+  Trash2,
+} from "lucide-react";
 import type { ProfileItem } from "../types/profile";
+import { DeviceListSection } from "./DeviceListSection";
 import {
   formatBytes,
   formatExpirationDate,
@@ -15,11 +25,15 @@ interface ProfileCardProps {
   profile: ProfileItem;
   selected: boolean;
   busy: boolean;
+  deviceBusyKey: string | null;
   onSelect: (id: string) => void;
   onToggleEnabled: (profile: ProfileItem) => void;
   onEdit: (profile: ProfileItem) => void;
   onExtend: (profile: ProfileItem) => void;
   onDelete: (id: string) => void;
+  onToggleDeviceSuspend: (profileId: string, ip: string, suspended: boolean) => void;
+  onBlacklistDevice: (profileId: string, ip: string) => void;
+  onUnblacklistIp: (ip: string) => void;
 }
 
 function StatusLabel({ profile }: { profile: ProfileItem }) {
@@ -69,13 +83,19 @@ export function ProfileCard({
   profile,
   selected,
   busy,
+  deviceBusyKey,
   onSelect,
   onToggleEnabled,
   onEdit,
   onExtend,
   onDelete,
+  onToggleDeviceSuspend,
+  onBlacklistDevice,
+  onUnblacklistIp,
 }: ProfileCardProps) {
   const [confirmDelete, setConfirmDelete] = useState(false);
+  const [devicesOpenOverride, setDevicesOpenOverride] = useState<boolean | null>(null);
+  const showDevices = devicesOpenOverride ?? (selected && profile.devices.length > 0);
 
   const usagePercent =
     profile.dataLimitBytes && profile.dataLimitBytes > 0
@@ -196,7 +216,7 @@ export function ProfileCard({
 
         {/* Actions directes du profil */}
         <div className="flex flex-wrap items-center justify-between gap-2 border-t border-white/[0.06] pt-3.5">
-          <div className="flex flex-wrap items-center gap-2">
+          <div className="flex flex-wrap items-center gap-1.5">
             <button
               type="button"
               disabled={busy}
@@ -206,7 +226,7 @@ export function ProfileCard({
                   ? `Désactiver ${profile.name}`
                   : `Activer ${profile.name}`
               }
-              className={`inline-flex min-h-[36px] items-center gap-1.5 rounded-lg border px-3 py-1.5 text-xs font-medium whitespace-nowrap shrink-0 transition-colors cursor-pointer disabled:opacity-50 ${
+              className={`inline-flex min-h-[34px] items-center gap-1.5 rounded-lg border px-2.5 py-1.5 text-xs font-medium whitespace-nowrap shrink-0 transition-colors cursor-pointer disabled:opacity-50 ${
                 profile.enabled
                   ? "border-white/10 bg-white/[0.03] text-slate-200 hover:bg-white/[0.08]"
                   : "border-emerald-500/35 bg-emerald-500/15 text-emerald-300 hover:bg-emerald-500/25"
@@ -221,7 +241,7 @@ export function ProfileCard({
               disabled={busy}
               onClick={() => onExtend(profile)}
               aria-label={`Prolonger ${profile.name}`}
-              className="inline-flex min-h-[36px] items-center gap-1.5 rounded-lg border border-white/10 bg-white/[0.03] px-3 py-1.5 text-xs font-medium text-slate-200 whitespace-nowrap shrink-0 transition-colors hover:bg-white/[0.08] cursor-pointer disabled:opacity-50"
+              className="inline-flex min-h-[34px] items-center gap-1.5 rounded-lg border border-white/10 bg-white/[0.03] px-2.5 py-1.5 text-xs font-medium text-slate-200 whitespace-nowrap shrink-0 transition-colors hover:bg-white/[0.08] cursor-pointer disabled:opacity-50"
             >
               <CalendarPlus className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
               <span>Prolonger</span>
@@ -232,15 +252,39 @@ export function ProfileCard({
               disabled={busy}
               onClick={() => onEdit(profile)}
               aria-label={`Modifier ${profile.name}`}
-              className="inline-flex min-h-[36px] items-center gap-1.5 rounded-lg border border-white/10 bg-white/[0.03] px-3 py-1.5 text-xs font-medium text-slate-200 whitespace-nowrap shrink-0 transition-colors hover:bg-white/[0.08] cursor-pointer disabled:opacity-50"
+              className="inline-flex min-h-[34px] items-center gap-1.5 rounded-lg border border-white/10 bg-white/[0.03] px-2.5 py-1.5 text-xs font-medium text-slate-200 whitespace-nowrap shrink-0 transition-colors hover:bg-white/[0.08] cursor-pointer disabled:opacity-50"
             >
               <Pencil className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
               <span>Modifier</span>
             </button>
+
+            <button
+              type="button"
+              onClick={() => setDevicesOpenOverride(!showDevices)}
+              aria-expanded={showDevices}
+              aria-label={`Afficher les appareils de ${profile.name}`}
+              className={`inline-flex min-h-[34px] items-center gap-1.5 rounded-lg border px-2.5 py-1.5 text-xs font-medium whitespace-nowrap shrink-0 transition-colors cursor-pointer ${
+                profile.activeDevicesCount > 0
+                  ? "border-emerald-500/30 bg-emerald-500/10 text-emerald-300 hover:bg-emerald-500/20"
+                  : showDevices
+                    ? "border-white/20 bg-white/[0.08] text-white"
+                    : "border-white/10 bg-white/[0.03] text-slate-200 hover:bg-white/[0.08]"
+              }`}
+            >
+              <Smartphone className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
+              <span>
+                Appareils ({profile.devices.length})
+              </span>
+              {showDevices ? (
+                <ChevronUp className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
+              ) : (
+                <ChevronDown className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
+              )}
+            </button>
           </div>
 
           {confirmDelete ? (
-            <div className="flex items-center gap-2">
+            <div className="flex items-center gap-1.5">
               <button
                 type="button"
                 disabled={busy}
@@ -249,14 +293,14 @@ export function ProfileCard({
                   onDelete(profile.id);
                 }}
                 aria-label={`Confirmer la suppression de ${profile.name}`}
-                className="inline-flex min-h-[36px] items-center rounded-lg bg-rose-600 px-3 py-1.5 text-xs font-semibold text-white whitespace-nowrap shrink-0 transition-colors hover:bg-rose-500 cursor-pointer disabled:opacity-50"
+                className="inline-flex min-h-[34px] items-center rounded-lg bg-rose-600 px-2.5 py-1.5 text-xs font-semibold text-white whitespace-nowrap shrink-0 transition-colors hover:bg-rose-500 cursor-pointer disabled:opacity-50"
               >
                 Confirmer
               </button>
               <button
                 type="button"
                 onClick={() => setConfirmDelete(false)}
-                className="inline-flex min-h-[36px] items-center rounded-lg border border-white/10 px-3 py-1.5 text-xs font-medium text-slate-300 whitespace-nowrap shrink-0 transition-colors hover:bg-white/[0.06] cursor-pointer"
+                className="inline-flex min-h-[34px] items-center rounded-lg border border-white/10 px-2.5 py-1.5 text-xs font-medium text-slate-300 whitespace-nowrap shrink-0 transition-colors hover:bg-white/[0.06] cursor-pointer"
               >
                 Annuler
               </button>
@@ -267,13 +311,25 @@ export function ProfileCard({
               disabled={busy}
               onClick={() => setConfirmDelete(true)}
               aria-label={`Supprimer ${profile.name}`}
-              className="inline-flex min-h-[36px] items-center gap-1.5 rounded-lg border border-rose-500/20 bg-rose-500/5 px-3 py-1.5 text-xs font-medium text-rose-300 whitespace-nowrap shrink-0 transition-colors hover:bg-rose-500/15 cursor-pointer disabled:opacity-50"
+              className="inline-flex min-h-[34px] items-center gap-1.5 rounded-lg border border-rose-500/20 bg-rose-500/5 px-2.5 py-1.5 text-xs font-medium text-rose-300 whitespace-nowrap shrink-0 transition-colors hover:bg-rose-500/15 cursor-pointer disabled:opacity-50"
             >
               <Trash2 className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
               <span>Supprimer</span>
             </button>
           )}
         </div>
+
+        {showDevices && (
+          <DeviceListSection
+            profileId={profile.id}
+            profileName={profile.name}
+            devices={profile.devices}
+            busyKey={deviceBusyKey}
+            onToggleSuspend={onToggleDeviceSuspend}
+            onBlacklist={onBlacklistDevice}
+            onUnblacklist={onUnblacklistIp}
+          />
+        )}
       </div>
     </article>
   );

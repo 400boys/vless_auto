@@ -13,6 +13,23 @@ export type ProfileComputedStatus =
   | "expired"
   | "quota_exceeded";
 
+export interface ProfileDevice {
+  ip: string;
+  userAgent: string | null;
+  bytesUsed: number;
+  firstSeenAt: string;
+  lastSeenAt: string;
+  suspended: boolean;
+}
+
+export interface BlacklistedIp {
+  ip: string;
+  reason: string | null;
+  blacklistedAt: string;
+  sourceProfileId: string | null;
+  sourceProfileName: string | null;
+}
+
 export interface VlessProfile {
   id: string;
   name: string;
@@ -24,6 +41,7 @@ export interface VlessProfile {
   expiresAt: string | null;
   createdAt: string;
   lastActiveAt: string | null;
+  devices: ProfileDevice[];
 }
 
 export interface CreateProfileInput {
@@ -232,10 +250,24 @@ export function validateUpdateInput(raw: unknown): { ok: true; data: UpdateProfi
   return { ok: true, data };
 }
 
+export interface DeviceAccessResult {
+  allowed: boolean;
+  reason?: "BLACKLISTED" | "DEVICE_SUSPENDED";
+}
+
+function cloneProfile(profile: VlessProfile): VlessProfile {
+  return {
+    ...profile,
+    devices: profile.devices.map((d) => ({ ...d })),
+  };
+}
+
 export class ProfileStore {
   private readonly filePath: string;
   private readonly defaultUuid: string;
   private profiles: VlessProfile[] = [];
+  private blacklist: BlacklistedIp[] = [];
+  private blacklistSet = new Set<string>();
   private uuidBuffers = new Map<string, Buffer>();
   private dirty = false;
 
@@ -247,24 +279,81 @@ export class ProfileStore {
 
   private load(): void {
     let loaded: VlessProfile[] = [];
+    let loadedBlacklist: BlacklistedIp[] = [];
 
     if (fs.existsSync(this.filePath)) {
       try {
         const raw = fs.readFileSync(this.filePath, "utf8");
-        const parsed = JSON.parse(raw) as { profiles?: VlessProfile[] };
+        const parsed = JSON.parse(raw) as {
+          profiles?: Array<Partial<VlessProfile>>;
+          blacklist?: Array<Partial<BlacklistedIp>>;
+        };
         if (Array.isArray(parsed.profiles)) {
-          loaded = parsed.profiles.filter(
-            (p) =>
-              p &&
-              typeof p.id === "string" &&
-              typeof p.name === "string" &&
-              typeof p.uuid === "string"
-          );
+          loaded = parsed.profiles
+            .filter(
+              (p): p is Partial<VlessProfile> & { id: string; name: string; uuid: string } =>
+                Boolean(
+                  p &&
+                    typeof p.id === "string" &&
+                    typeof p.name === "string" &&
+                    typeof p.uuid === "string"
+                )
+            )
+            .map((p) => ({
+              id: p.id,
+              name: p.name,
+              uuid: p.uuid,
+              enabled: p.enabled !== false,
+              maxSpeedMbps: typeof p.maxSpeedMbps === "number" ? p.maxSpeedMbps : null,
+              dataLimitBytes: typeof p.dataLimitBytes === "number" ? p.dataLimitBytes : null,
+              bytesUsed: typeof p.bytesUsed === "number" ? p.bytesUsed : 0,
+              expiresAt: typeof p.expiresAt === "string" ? p.expiresAt : null,
+              createdAt: typeof p.createdAt === "string" ? p.createdAt : new Date().toISOString(),
+              lastActiveAt: typeof p.lastActiveAt === "string" ? p.lastActiveAt : null,
+              devices: Array.isArray(p.devices)
+                ? p.devices
+                    .filter((d): d is ProfileDevice => Boolean(d && typeof d.ip === "string"))
+                    .map((d) => ({
+                      ip: d.ip,
+                      userAgent: typeof d.userAgent === "string" ? d.userAgent : null,
+                      bytesUsed: typeof d.bytesUsed === "number" ? d.bytesUsed : 0,
+                      firstSeenAt:
+                        typeof d.firstSeenAt === "string"
+                          ? d.firstSeenAt
+                          : new Date().toISOString(),
+                      lastSeenAt:
+                        typeof d.lastSeenAt === "string"
+                          ? d.lastSeenAt
+                          : new Date().toISOString(),
+                      suspended: Boolean(d.suspended),
+                    }))
+                : [],
+            }));
+        }
+        if (Array.isArray(parsed.blacklist)) {
+          loadedBlacklist = parsed.blacklist
+            .filter((b): b is Partial<BlacklistedIp> & { ip: string } =>
+              Boolean(b && typeof b.ip === "string" && b.ip.trim().length > 0)
+            )
+            .map((b) => ({
+              ip: b.ip.trim(),
+              reason: typeof b.reason === "string" ? b.reason : null,
+              blacklistedAt:
+                typeof b.blacklistedAt === "string"
+                  ? b.blacklistedAt
+                  : new Date().toISOString(),
+              sourceProfileId: typeof b.sourceProfileId === "string" ? b.sourceProfileId : null,
+              sourceProfileName:
+                typeof b.sourceProfileName === "string" ? b.sourceProfileName : null,
+            }));
         }
       } catch (err) {
         console.error("Impossible de lire le fichier des profils, réinitialisation par défaut:", err);
       }
     }
+
+    this.blacklist = loadedBlacklist;
+    this.rebuildBlacklistIndex();
 
     if (loaded.length === 0) {
       loaded = [
@@ -279,6 +368,7 @@ export class ProfileStore {
           expiresAt: null,
           createdAt: new Date().toISOString(),
           lastActiveAt: null,
+          devices: [],
         },
       ];
       this.profiles = loaded;
@@ -302,11 +392,22 @@ export class ProfileStore {
     }
   }
 
+  private rebuildBlacklistIndex(): void {
+    this.blacklistSet.clear();
+    for (const item of this.blacklist) {
+      this.blacklistSet.add(item.ip);
+    }
+  }
+
   saveNow(): void {
     const dir = path.dirname(this.filePath);
     fs.mkdirSync(dir, { recursive: true });
     const tempPath = `${this.filePath}.${process.pid}.${Date.now()}.tmp`;
-    fs.writeFileSync(tempPath, JSON.stringify({ profiles: this.profiles }, null, 2), "utf8");
+    fs.writeFileSync(
+      tempPath,
+      JSON.stringify({ profiles: this.profiles, blacklist: this.blacklist }, null, 2),
+      "utf8"
+    );
     fs.renameSync(tempPath, this.filePath);
     this.dirty = false;
   }
@@ -318,18 +419,18 @@ export class ProfileStore {
   }
 
   list(): VlessProfile[] {
-    return this.profiles.map((p) => ({ ...p }));
+    return this.profiles.map(cloneProfile);
   }
 
   getById(id: string): VlessProfile | undefined {
     const found = this.profiles.find((p) => p.id === id);
-    return found ? { ...found } : undefined;
+    return found ? cloneProfile(found) : undefined;
   }
 
   getPrimary(): VlessProfile | undefined {
     const defaultProfile = this.profiles.find((p) => p.id === "default");
     const first = defaultProfile ?? this.profiles[0];
-    return first ? { ...first } : undefined;
+    return first ? cloneProfile(first) : undefined;
   }
 
   /**
@@ -364,12 +465,13 @@ export class ProfileStore {
       expiresAt: input.expiresAt,
       createdAt: new Date().toISOString(),
       lastActiveAt: null,
+      devices: [],
     };
 
     this.profiles.push(profile);
     this.uuidBuffers.set(profile.id, uuidToBuffer(profile.uuid));
     this.saveNow();
-    return { ...profile };
+    return cloneProfile(profile);
   }
 
   update(id: string, patch: UpdateProfileInput): VlessProfile | null {
@@ -396,10 +498,13 @@ export class ProfileStore {
     }
     if (patch.resetUsage) {
       profile.bytesUsed = 0;
+      for (const device of profile.devices) {
+        device.bytesUsed = 0;
+      }
     }
 
     this.saveNow();
-    return { ...profile };
+    return cloneProfile(profile);
   }
 
   /**
@@ -417,7 +522,7 @@ export class ProfileStore {
     profile.expiresAt = new Date(baseMs + days * MS_PER_DAY).toISOString();
 
     this.saveNow();
-    return { ...profile };
+    return cloneProfile(profile);
   }
 
   delete(id: string): boolean {
@@ -431,29 +536,149 @@ export class ProfileStore {
     return true;
   }
 
-  recordTraffic(id: string, bytes: number, nowMs = Date.now()): VlessProfile | null {
+  recordTraffic(id: string, bytes: number, nowMs = Date.now(), clientIp?: string): VlessProfile | null {
     const profile = this.profiles.find((p) => p.id === id);
     if (!profile) {
       return null;
     }
+    const iso = new Date(nowMs).toISOString();
     if (bytes > 0) {
       profile.bytesUsed += bytes;
     }
-    profile.lastActiveAt = new Date(nowMs).toISOString();
+    profile.lastActiveAt = iso;
+
+    if (clientIp) {
+      const device = profile.devices.find((d) => d.ip === clientIp);
+      if (device) {
+        if (bytes > 0) {
+          device.bytesUsed += bytes;
+        }
+        device.lastSeenAt = iso;
+      }
+    }
+
     this.dirty = true;
     return profile;
   }
 
-  markActive(id: string, nowMs = Date.now()): void {
+  markActive(id: string, nowMs = Date.now(), clientIp?: string, userAgent?: string | null): void {
     const profile = this.profiles.find((p) => p.id === id);
     if (!profile) {
       return;
     }
+    const iso = new Date(nowMs).toISOString();
     const wasNeverUsed = profile.lastActiveAt === null;
-    profile.lastActiveAt = new Date(nowMs).toISOString();
+    profile.lastActiveAt = iso;
+
+    let isNewDevice = false;
+    if (clientIp) {
+      let device = profile.devices.find((d) => d.ip === clientIp);
+      if (!device) {
+        device = {
+          ip: clientIp,
+          userAgent: userAgent ? userAgent.slice(0, 120) : null,
+          bytesUsed: 0,
+          firstSeenAt: iso,
+          lastSeenAt: iso,
+          suspended: false,
+        };
+        profile.devices.push(device);
+        isNewDevice = true;
+      } else {
+        device.lastSeenAt = iso;
+        if (userAgent && !device.userAgent) {
+          device.userAgent = userAgent.slice(0, 120);
+        }
+      }
+    }
+
     this.dirty = true;
-    if (wasNeverUsed) {
+    if (wasNeverUsed || isNewDevice) {
       this.saveNow();
     }
+  }
+
+  checkDeviceAccess(profileId: string, clientIp: string): DeviceAccessResult {
+    if (this.blacklistSet.has(clientIp)) {
+      return { allowed: false, reason: "BLACKLISTED" };
+    }
+    const profile = this.profiles.find((p) => p.id === profileId);
+    if (profile) {
+      const device = profile.devices.find((d) => d.ip === clientIp);
+      if (device?.suspended) {
+        return { allowed: false, reason: "DEVICE_SUSPENDED" };
+      }
+    }
+    return { allowed: true };
+  }
+
+  setDeviceSuspended(profileId: string, ip: string, suspended: boolean): VlessProfile | null {
+    const profile = this.profiles.find((p) => p.id === profileId);
+    if (!profile) {
+      return null;
+    }
+    const nowIso = new Date().toISOString();
+    let device = profile.devices.find((d) => d.ip === ip);
+    if (!device) {
+      device = {
+        ip,
+        userAgent: null,
+        bytesUsed: 0,
+        firstSeenAt: nowIso,
+        lastSeenAt: nowIso,
+        suspended,
+      };
+      profile.devices.push(device);
+    } else {
+      device.suspended = suspended;
+    }
+    this.saveNow();
+    return cloneProfile(profile);
+  }
+
+  isBlacklisted(ip: string): boolean {
+    return this.blacklistSet.has(ip);
+  }
+
+  listBlacklist(): BlacklistedIp[] {
+    return this.blacklist.map((b) => ({ ...b }));
+  }
+
+  addToBlacklist(params: {
+    ip: string;
+    reason?: string | null;
+    profileId?: string | null;
+  }): BlacklistedIp {
+    const existing = this.blacklist.find((b) => b.ip === params.ip);
+    if (existing) {
+      return { ...existing };
+    }
+    const sourceProfile = params.profileId
+      ? this.profiles.find((p) => p.id === params.profileId)
+      : undefined;
+
+    const entry: BlacklistedIp = {
+      ip: params.ip,
+      reason: params.reason?.trim() ? params.reason.trim().slice(0, 120) : null,
+      blacklistedAt: new Date().toISOString(),
+      sourceProfileId: sourceProfile?.id ?? null,
+      sourceProfileName: sourceProfile?.name ?? null,
+    };
+
+    this.blacklist.unshift(entry);
+    this.blacklistSet.add(entry.ip);
+    this.saveNow();
+    return { ...entry };
+  }
+
+  removeFromBlacklist(ip: string): boolean {
+    const idx = this.blacklist.findIndex((b) => b.ip === ip);
+    if (idx === -1) {
+      return false;
+    }
+    this.blacklist.splice(idx, 1);
+    this.blacklistSet.delete(ip);
+    this.saveNow();
+    return true;
   }
 }

@@ -108,6 +108,63 @@ export function decodeEarlyDataHeader(header: string | string[] | undefined): Bu
 }
 
 /**
+ * Normalizes an IP string by stripping IPv4-mapped IPv6 prefixes, brackets,
+ * whitespace, and ports (for IPv4:port).
+ */
+export function normalizeClientIp(raw: string | undefined | null): string | null {
+  if (!raw || typeof raw !== "string") {
+    return null;
+  }
+  let value = raw.split(",")[0].trim();
+  if (!value) {
+    return null;
+  }
+  // Remove IPv6 brackets and optional port: [2001:db8::1]:12345 -> 2001:db8::1
+  if (value.startsWith("[")) {
+    const closeIdx = value.indexOf("]");
+    if (closeIdx > 1) {
+      value = value.slice(1, closeIdx);
+    }
+  } else if (/^\d{1,3}(\.\d{1,3}){3}:\d+$/.test(value)) {
+    value = value.slice(0, value.lastIndexOf(":"));
+  }
+
+  if (value.toLowerCase().startsWith("::ffff:")) {
+    value = value.slice(7);
+  }
+
+  // Keep only safe IPv4/IPv6 characters
+  const cleaned = value.replace(/[^0-9a-fA-F.:]/g, "");
+  if (!cleaned || cleaned.length > 45) {
+    return null;
+  }
+  return cleaned;
+}
+
+/**
+ * Extracts the real client IP address from reverse-proxy headers or socket.
+ */
+export function extractClientIp(
+  headers: Record<string, string | string[] | undefined>,
+  remoteAddress?: string | null
+): string {
+  const candidates = [
+    headers["cf-connecting-ip"],
+    headers["x-forwarded-for"],
+    headers["x-real-ip"],
+    remoteAddress,
+  ];
+  for (const candidate of candidates) {
+    const raw = Array.isArray(candidate) ? candidate[0] : candidate;
+    const normalized = normalizeClientIp(raw);
+    if (normalized) {
+      return normalized;
+    }
+  }
+  return "inconnu";
+}
+
+/**
  * Extracts and sanitizes the request host from X-Forwarded-Host or Host headers.
  */
 export function extractRequestHost(

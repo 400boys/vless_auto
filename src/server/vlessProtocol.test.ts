@@ -3,7 +3,9 @@ import assert from "node:assert/strict";
 import {
   buildVlessLink,
   decodeEarlyDataHeader,
+  extractClientIp,
   extractRequestHost,
+  normalizeClientIp,
   parseUpgradeRequestUrl,
   parseVlessHeader,
   parseVlessPacket,
@@ -203,4 +205,13 @@ test("decodeEarlyDataHeader decodes base64url VLESS early data from Sec-WebSocke
     assert.deepEqual(parsed.packet.initialPayload, Buffer.from("EARLY"));
   }
   assert.equal(decodeEarlyDataHeader("vless"), null);
+});
+
+test("extractClientIp extracts real client IP from proxy headers and strips IPv4-mapped prefix", () => {
+  assert.equal(
+    extractClientIp({ "x-forwarded-for": "102.244.12.34, 10.0.0.1" }, "::ffff:127.0.0.1"),
+    "102.244.12.34"
+  );
+  assert.equal(extractClientIp({}, "::ffff:192.168.1.5"), "192.168.1.5");
+  assert.equal(normalizeClientIp("[2001:db8::1]:443"), "2001:db8::1");
 });
