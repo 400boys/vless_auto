@@ -1,0 +1,8 @@
+{
+  "name": "Serveur VLESS WebSocket",
+  "description": "Serveur proxy VLESS sur WebSocket TLS avec génération automatique du lien de configuration et du QR Code.",
+  "requestFramePermissions": [],
+  "majorCapabilities": [
+    "MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"
+  ]
+}
